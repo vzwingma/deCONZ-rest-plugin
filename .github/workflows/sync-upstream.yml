@@ -1,0 +1,83 @@
+name: Sync upstream (releases stables)
+
+# Fork vzwingma/deCONZ-rest-plugin : la branche `deploy` = dernière release stable de dresden-elektronik
+# + les commits Topology (GET /topology). Chaque lundi, si une release stable plus récente existe, ce workflow
+# crée une branche à partir de son tag, y rejoue les commits Topology, puis ouvre une PR vers `deploy`.
+# Conflit : une issue est ouverte, rien n'est publié. Fusionner la PR = valider la montée de version ;
+# le dépôt domotique recompile ensuite `deploy` (image :latest).
+on:
+  schedule:
+    - cron: '0 4 * * 1'
+  workflow_dispatch:
+
+env:
+  UPSTREAM_REPO: https://github.com/dresden-elektronik/deconz-rest-plugin
+  BASE_BRANCH: deploy
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      pull-requests: write
+      issues: write
+    env:
+      # SYNC_TOKEN (PAT : contents, pull-requests, workflows) : requis pour pousser des fichiers .github/workflows amont
+      GH_TOKEN: ${{ secrets.SYNC_TOKEN || secrets.GITHUB_TOKEN }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ env.BASE_BRANCH }}
+          fetch-depth: 0
+          token: ${{ secrets.SYNC_TOKEN || secrets.GITHUB_TOKEN }}
+      - name: Dernière release stable amont
+        id: tags
+        run: |
+          git fetch --quiet --tags "$UPSTREAM_REPO"
+          current=$(git describe --tags --abbrev=0 --match 'v[0-9]*.[0-9]*.[0-9]*' --exclude '*-*' HEAD)
+          latest=$(git tag --list 'v[0-9]*.[0-9]*.[0-9]*' | grep -v -- '-' | sort -V | tail -1)
+          echo "current=$current" >> "$GITHUB_OUTPUT"
+          echo "latest=$latest" >> "$GITHUB_OUTPUT"
+          if [ "$current" = "$latest" ] || [ "$(printf '%s\n%s\n' "$current" "$latest" | sort -V | tail -1)" = "$current" ]; then
+            echo "À jour ($current)" ; echo "needed=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "Montée $current -> $latest" ; echo "needed=true" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Rejouer les commits Topology sur la nouvelle release
+        id: replay
+        if: steps.tags.outputs.needed == 'true'
+        env:
+          CURRENT: ${{ steps.tags.outputs.current }}
+          LATEST: ${{ steps.tags.outputs.latest }}
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          branch="sync/$LATEST"
+          # commits propres au fork = ceux de deploy absents de la release actuelle (hors fusions)
+          commits=$(git rev-list --reverse --no-merges "$CURRENT"..HEAD)
+          git checkout -B "$branch" "$LATEST"
+          if git cherry-pick -x $commits; then
+            echo "ok=true" >> "$GITHUB_OUTPUT"
+            git push --force-with-lease origin "$branch"
+          else
+            git cherry-pick --abort || true
+            echo "ok=false" >> "$GITHUB_OUTPUT"
+          fi
+      - name: PR vers deploy
+        if: steps.replay.outputs.ok == 'true'
+        env:
+          CURRENT: ${{ steps.tags.outputs.current }}
+          LATEST: ${{ steps.tags.outputs.latest }}
+        run: |
+          # la fusion est propre : les commits Topology déjà présents dans deploy sont identiques à leurs copies rejouées
+          gh pr create --base "$BASE_BRANCH" --head "sync/$LATEST" \
+            --title "Montée sur deCONZ ${LATEST#v} (+ commits Topology)" \
+            --body "Release stable amont \`$LATEST\` (précédente : \`$CURRENT\`). Les commits Topology ont été rejoués sans conflit. Après fusion, le CI de vzwingma/domotique recompile et publie l'image \`:latest\`." \
+            || gh pr list --head "sync/$LATEST" --json url
+      - name: Issue en cas de conflit
+        if: steps.tags.outputs.needed == 'true' && steps.replay.outputs.ok == 'false'
+        env:
+          LATEST: ${{ steps.tags.outputs.latest }}
+        run: |
+          gh issue create --title "Conflit : rejouer Topology sur ${LATEST}" \
+            --body "Le rejeu automatique des commits Topology sur \`$LATEST\` a échoué. Résolution manuelle requise (cherry-pick des commits de \`deploy\` sur le tag)."
