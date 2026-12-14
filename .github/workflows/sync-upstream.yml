@@ -69,7 +69,7 @@ jobs:
           CURRENT: ${{ steps.tags.outputs.current }}
           LATEST: ${{ steps.tags.outputs.latest }}
         run: |
-          # `deploy` ne partage pas l'historique de la nouvelle release : PR en fusion de branches liées par le tag
+          # la fusion est propre : les commits Topology déjà présents dans deploy sont identiques à leurs copies rejouées
           gh pr create --base "$BASE_BRANCH" --head "sync/$LATEST" \
             --title "Montée sur deCONZ ${LATEST#v} (+ commits Topology)" \
             --body "Release stable amont \`$LATEST\` (précédente : \`$CURRENT\`). Les commits Topology ont été rejoués sans conflit. Après fusion, le CI de vzwingma/domotique recompile et publie l'image \`:latest\`." \
